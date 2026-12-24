@@ -151,10 +151,15 @@ public final class WalletTransfers {
             }
             UUID id;
             int part;
+            // Lọc trước LIMIT để một hồ sơ cần đối soát không chặn các yêu cầu hợp lệ phía sau.
             try (var q = c.prepareStatement("""
                     SELECT r.review_id,t.destination_part FROM wallet_review r JOIN wallet_transfer t
                       ON t.request_id=r.original
                     WHERE r.refund_id IS NOT NULL AND r.queued_at IS NULL AND t.destination_part=ANY(?)
+                      AND r.decision='APPROVE' AND r.maker<>r.reviewer AND t.stage='COMPLETED'
+                      AND r.amount=t.amount AND r.currency=t.currency
+                      AND uuid_extract_version(r.refund_id)=7 AND r.refund_id>=bzn_wallet_oldest_online()
+                      AND NOT EXISTS (SELECT FROM wallet_transfer existing WHERE existing.request_id=r.refund_id)
                     ORDER BY r.review_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
                     """)) {
                 q.setArray(1, c.createArrayOf("int4", PgWalletService.box(parts)));

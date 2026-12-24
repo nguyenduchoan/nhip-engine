@@ -16,6 +16,8 @@ import bzn.wallet.api.WalletStatus;
 import bzn.wallet.pg.WalletTransfers.Order;
 import java.sql.SQLException;
 import java.sql.SQLTransientException;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
@@ -148,6 +150,48 @@ class WalletTransfersTest {
             assertThat(service.advance(refund)).isEqualTo(COMPLETED);
             assertThat(db.balance(17,1)).containsExactly(70,0);
             assertThat(db.balance(18,1)).containsExactly(130,0);
+            audit();
+        }
+    }
+
+    @Test
+    void ineligibleRefundsDoNotBlockLaterApprovedRefund() throws Exception {
+        db.openPlayers(50, 51, 1, 100);
+        var expired = new Order(IDS.next(), 50, 51, 1, 1);
+        var duplicate = new Order(IDS.next(), 50, 51, 1, 1);
+        var mismatch = new Order(IDS.next(), 50, 51, 1, 1);
+        var valid = new Order(IDS.next(), 50, 51, 1, 1);
+        try (var node = owner("refund-queue", 50, 51); var c = db.ds.getConnection()) {
+            var service = new WalletTransfers(node);
+            for (var order : List.of(expired, duplicate, mismatch, valid)) {
+                service.submit(order);
+                service.advance(order.id());
+                assertThat(service.advance(order.id())).isEqualTo(COMPLETED);
+            }
+            record Review(Order original, UUID refund, long amount) {}
+            var oldRefund = UUID.fromString("00000000-0000-7000-8000-000000000000");
+            var newRefund = IDS.next();
+            try (var insert = c.prepareStatement("""
+                    INSERT INTO wallet_review(review_id,original,currency,amount,maker,reason,reviewer,decision,note,refund_id)
+                    VALUES(?,?,1,?,'maker','reason','reviewer','APPROVE','note',?)
+                    """)) {
+                for (var row : List.of(new Review(expired, oldRefund, 1), new Review(duplicate, duplicate.id(), 1),
+                        new Review(mismatch, IDS.next(), 2), new Review(valid, newRefund, 1))) {
+                    insert.setObject(1, IDS.next());
+                    insert.setObject(2, row.original().id());
+                    insert.setLong(3, row.amount());
+                    insert.setObject(4, row.refund());
+                    insert.executeUpdate();
+                }
+            }
+            assertThat(service.queueApproved()).isTrue();
+            assertThat(service.queueApproved()).isFalse();
+            assertThat(db.count("SELECT count(*) FROM wallet_review r JOIN wallet_transfer t ON t.request_id=r.original"
+                    + " WHERE t.destination_part=51 AND r.queued_at IS NULL")).isEqualTo(3);
+            assertThat(service.advance(newRefund)).isEqualTo(IN_TRANSIT);
+            assertThat(service.advance(newRefund)).isEqualTo(COMPLETED);
+            assertThat(db.balance(50, 1)).containsExactly(97, 0);
+            assertThat(db.balance(51, 1)).containsExactly(103, 0);
             audit();
         }
     }

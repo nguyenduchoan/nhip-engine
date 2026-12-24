@@ -551,10 +551,12 @@ export class Connection {
     const existing = this.waiters.get(actionId);
     try {
       // Chừa đủ chỗ cho rid lớn nhất khi gửi lại sau khi đổi kết nối.
-      checkActionSize(op, body, big(room), this.frameLimit);
+      if (typeof room === "number" && !Number.isSafeInteger(room)) throw new Error("mã phòng cần số nguyên chính xác");
+      const roomId = big(room);
+      checkActionSize(op, body, roomId, this.frameLimit);
       validateAction(op, body, actionId);
       // Chép body: người gọi có thể dùng lại bộ đệm; bản trong bộ nhớ phải giống bản đã lưu bền.
-      store.add({ actionId, op, room: big(room), body: body.slice(), createdAt: this.now() });
+      store.add({ actionId, op, room: roomId, body, createdAt: this.now() });
     } catch (e) {
       return Promise.reject(e);
     }

@@ -34,6 +34,7 @@ interface StoredShape {
   env: string;
   user: string;
   actions: StoredAction[];
+  order?: number;
 }
 
 /** Khoá mặc định của bản trước (định dạng 1, không ghi chủ, dùng chung mọi tài khoản trên máy). */
@@ -57,13 +58,17 @@ function toHex(bytes: Uint8Array): string {
 
 function fromHex(text: string): Uint8Array {
   if (text.length % 2 !== 0) throw new Error("hex lẻ");
+  if (!/^[0-9a-f]*$/i.test(text)) throw new Error("hex sai");
   const out = new Uint8Array(text.length / 2);
   for (let i = 0; i < out.length; i++) {
-    const byte = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
-    if (Number.isNaN(byte)) throw new Error("hex sai");
-    out[i] = byte;
+    out[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
+}
+
+function copyAction(action: PendingAction): PendingAction {
+  // Buffer.slice() vẫn dùng chung vùng nhớ với đầu vào.
+  return { ...action, body: new Uint8Array(action.body) };
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -72,17 +77,32 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+function requireSameAction(a: PendingAction, b: PendingAction): void {
+  if (a.op !== b.op || a.room !== b.room || !sameBytes(a.body, b.body)) throw new ActionMismatchError(a.actionId);
+}
+
+function checkTarget(op: number, room: bigint): void {
+  if (!Number.isInteger(op) || op <= 0 || op > 0xffffffff) throw new Error("op sai");
+  if (room < BigInt(0) || room > BigInt("18446744073709551615")) throw new Error("room sai");
+}
+
 function parseStored(a: unknown): PendingAction {
   const x = a as Partial<StoredAction> | null;
   if (!x || typeof x.id !== "string" || x.id === "") throw new Error("thiếu id");
-  if (typeof x.op !== "number" || !Number.isInteger(x.op)) throw new Error("op sai");
-  if (typeof x.room !== "string" || typeof x.body !== "string") throw new Error("room/body sai");
+  // Mã phải dùng được trong khoá, kể cả lúc chuyển dữ liệu từ định dạng cũ.
+  encodeURIComponent(x.id);
+  if (typeof x.op !== "number" || typeof x.room !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(x.room)) {
+    throw new Error("op/room sai");
+  }
+  if (typeof x.body !== "string") throw new Error("body sai");
+  const room = BigInt(x.room);
+  checkTarget(x.op, room);
   return {
     actionId: x.id,
     op: x.op,
-    room: BigInt(x.room),
+    room,
     body: fromHex(x.body),
-    createdAt: typeof x.at === "number" ? x.at : 0,
+    createdAt: typeof x.at === "number" && Number.isFinite(x.at) ? x.at : 0,
   };
 }
 
@@ -124,12 +144,15 @@ function messageOf(e: unknown): string {
 }
 
 /**
- * Kho lệnh đang chờ của MỘT chủ (môi trường + tài khoản), lưu bền qua `KeyValueStorage` (một khoá, JSON). `add` ghi
+ * Kho lệnh đang chờ của MỘT chủ (môi trường + tài khoản), lưu bền qua `KeyValueStorage`. Kho có thể liệt kê
+ * khoá lưu mỗi lệnh riêng; kho cũ không liệt kê được dùng một khoá JSON. `add` ghi
  * xuống trước khi trả về: người gọi chỉ được gửi lệnh sau khi `add` thành công. `remove` chỉ gọi khi có trả lời dứt
  * khoát. Thứ tự chèn được giữ để gửi lại theo thứ tự tạo lệnh.
  */
 export class PendingActionStore {
   private readonly actions = new Map<string, PendingAction>();
+  private readonly individualKeys: boolean = false;
+  private nextOrder = 0;
   /**
    * Lỗi đọc dữ liệu cũ. Dữ liệu không chứng minh được thuộc chủ này (định dạng cũ, ghi chủ khác) bị cách ly nguyên
    * khối; mục hỏng bị cách ly từng mục (các lệnh còn đọc được vẫn giữ và gửi lại). Phần cách ly được NỐI THÊM vào
@@ -148,9 +171,11 @@ export class PendingActionStore {
     let loadError: unknown;
     let moved = false;
     let movedAll = true;
+    const conflicts = new Set<string>();
     try {
+      this.individualKeys = typeof storage.key === "function" && typeof storage.length === "number";
       const raw = storage.getItem(key);
-      if (raw) {
+      if (raw !== null) {
         let entries: unknown[] | undefined;
         try {
           entries = this.entriesOf(JSON.parse(raw));
@@ -159,30 +184,30 @@ export class PendingActionStore {
           moved = true;
           movedAll = quarantine(storage, key, raw, messageOf(e), onPersistError) && movedAll;
         }
-        const bad: unknown[] = [];
-        for (const a of entries ?? []) {
-          try {
-            const action = parseStored(a);
-            if (!this.actions.has(action.actionId)) this.actions.set(action.actionId, action);
-          } catch (e) {
-            loadError ??= e;
-            bad.push(a);
+        if (entries) {
+          const { bad, error } = this.loadEntries(entries, conflicts);
+          if (bad.length > 0) {
+            loadError = error;
+            moved = true;
+            movedAll = quarantine(storage, key, JSON.stringify(bad), "mục hỏng", onPersistError);
           }
         }
-        if (bad.length > 0) {
-          moved = true;
-          movedAll = quarantine(storage, key, JSON.stringify(bad), "mục hỏng", onPersistError) && movedAll;
-        }
+      }
+      if (this.individualKeys && movedAll) {
+        const error = this.loadIndividual(raw, conflicts);
+        loadError ??= error;
       }
     } catch (e) {
       loadError ??= e;
       movedAll = false;
     }
+    // Khi chuyển dở, bản cũ có thể mâu thuẫn với khoá riêng. Đợi lần nạp thành công để đối chiếu cả hai.
+    if (!movedAll && this.individualKeys) this.actions.clear();
     this.loadError = loadError;
     // Đọc hoặc cách ly thất bại: cả lần thêm/xoá sau đó cũng không được ghi đè dữ liệu chưa sao lưu.
     this.writable = movedAll;
     // Chỉ viết lại khoá chính khi phần cách ly đã nằm an toàn ở `.corrupt`; ghi lỗi thì giữ nguyên để không mất gì.
-    if (moved && movedAll) {
+    if (moved && movedAll && !this.individualKeys) {
       try {
         this.persist();
       } catch (e) {
@@ -230,6 +255,38 @@ export class PendingActionStore {
     return shape.actions;
   }
 
+  private loadEntries(entries: unknown[], conflicts: Set<string>) {
+    const bad: unknown[] = [];
+    const originals = new Map<string, unknown>();
+    let error: unknown;
+    for (const entry of entries) {
+      try {
+        const action = parseStored(entry);
+        const id = action.actionId;
+        const old = this.actions.get(id);
+        if (old) {
+          requireSameAction(old, action);
+        } else if (conflicts.has(id)) {
+          // Đã cách ly mã này do hai bản khác nhau. Không chọn bản thứ ba để gửi.
+          bad.push(entry);
+        } else {
+          originals.set(id, entry);
+          this.actions.set(id, action);
+        }
+      } catch (e) {
+        error ??= e;
+        if (e instanceof ActionMismatchError) {
+          const id = (entry as StoredAction).id;
+          conflicts.add(id);
+          bad.push(originals.get(id));
+          this.actions.delete(id);
+        }
+        bad.push(entry);
+      }
+    }
+    return { bad, error };
+  }
+
   get size(): number {
     return this.actions.size;
   }
@@ -239,12 +296,13 @@ export class PendingActionStore {
   }
 
   get(actionId: string): PendingAction | undefined {
-    return this.actions.get(actionId);
+    const action = this.actions.get(actionId);
+    return action && copyAction(action);
   }
 
   /** Theo thứ tự tạo. */
   list(): PendingAction[] {
-    return [...this.actions.values()];
+    return Array.from(this.actions.values(), copyAction);
   }
 
   /**
@@ -252,28 +310,42 @@ export class PendingActionStore {
    * Ghi xuống kho lỗi thì ném `PersistError` và không giữ lệnh trong bộ nhớ.
    */
   add(action: PendingAction): PendingAction {
+    if (!this.writable) throw new PersistError(new Error("chưa đọc hoặc cách ly được dữ liệu cũ"));
+    checkTarget(action.op, action.room);
     const old = this.actions.get(action.actionId);
     if (old) {
-      if (old.op !== action.op || old.room !== action.room || !sameBytes(old.body, action.body)) {
-        throw new ActionMismatchError(action.actionId);
-      }
-      return old;
+      requireSameAction(old, action);
+      return copyAction(old);
     }
-    this.actions.set(action.actionId, action);
     try {
-      this.persist();
+      const snapshot = copyAction(action);
+      const saved = this.individualKeys ? this.saveIndividual(snapshot).action : snapshot;
+      this.actions.set(saved.actionId, saved);
+      if (!this.individualKeys) this.persist();
+      return copyAction(saved);
     } catch (e) {
       this.actions.delete(action.actionId);
+      if (e instanceof ActionMismatchError) throw e;
       throw new PersistError(e);
     }
-    return action;
   }
 
   /** Xoá khi đã có trả lời dứt khoát. Trả true nếu có lệnh bị xoá. */
   remove(actionId: string): boolean {
-    if (!this.actions.delete(actionId)) return false;
+    // Giữ biên nhận của kết nối này cho tới khi chính nó có kết quả, kể cả khi thẻ khác đã xoá khoá.
+    const action = this.actions.get(actionId);
+    if (!action) return false;
+    this.actions.delete(actionId);
     try {
-      this.persist();
+      if (!this.writable) throw new Error("chưa đọc hoặc cách ly được dữ liệu cũ; cần nạp lại kho");
+      if (this.individualKeys) {
+        const key = this.actionKey(actionId);
+        const raw = this.storage.getItem(key);
+        if (raw !== null) {
+          requireSameAction(action, this.parseIndividual(key, raw).action);
+          this.storage.removeItem(key);
+        }
+      } else this.persist();
     } catch (e) {
       // Lần khởi động sau lệnh được gửi lại (server chống trùng theo actionId, trả lại cùng kết quả) và được báo
       // `actionSettled` thêm một lần: app phải xử lý kết quả theo actionId một cách idempotent. Báo lỗi để app biết.
@@ -282,17 +354,16 @@ export class PendingActionStore {
     return true;
   }
 
-  private persist(): void {
-    if (!this.writable) throw new Error("chưa đọc hoặc cách ly được dữ liệu cũ; cần nạp lại kho");
-    if (this.actions.size === 0) {
-      this.storage.removeItem(this.key);
-      return;
-    }
+  private actionKey(id: string): string {
+    return `${this.key}.action.${encodeURIComponent(id)}`;
+  }
+
+  private serialize(actions: PendingAction[], order?: number): string {
     const shape: StoredShape = {
       v: 2,
       env: this.owner.environment,
       user: this.owner.userId.toString(),
-      actions: [...this.actions.values()].map((a) => ({
+      actions: actions.map((a) => ({
         id: a.actionId,
         op: a.op,
         room: a.room.toString(),
@@ -300,6 +371,89 @@ export class PendingActionStore {
         at: a.createdAt,
       })),
     };
-    this.storage.setItem(this.key, JSON.stringify(shape));
+    if (order !== undefined) shape.order = order;
+    return JSON.stringify(shape);
+  }
+
+  private parseIndividual(key: string, raw: string) {
+    const shape: StoredShape = JSON.parse(raw);
+    const entries = this.entriesOf(shape);
+    if (entries.length !== 1) throw new Error("cần đúng một lệnh mỗi khoá");
+    const action = parseStored(entries[0]);
+    if (this.actionKey(action.actionId) !== key) throw new Error("id không khớp khoá");
+    const order = shape.order ?? 0;
+    if (!Number.isSafeInteger(order) || order < 0 || order >= Number.MAX_SAFE_INTEGER) throw new Error("thứ tự sai");
+    return { action, order };
+  }
+
+  private saveIndividual(action: PendingAction) {
+    const key = this.actionKey(action.actionId);
+    const raw = this.storage.getItem(key);
+    if (raw !== null) {
+      const saved = this.parseIndividual(key, raw);
+      requireSameAction(saved.action, action);
+      this.nextOrder = Math.max(this.nextOrder, saved.order + 1);
+      return saved;
+    }
+    const order = this.nextOrder++;
+    this.storage.setItem(key, this.serialize([action], order));
+    return { action, order };
+  }
+
+  private loadIndividual(legacy: string | null, conflicts: ReadonlySet<string>): unknown {
+    // Chỉ quét khi mở kho. Quét lại lúc gửi hoặc nhận có thể làm mất lệnh đang chờ của thẻ này.
+    const prefix = `${this.key}.action.`;
+    const keys: string[] = [];
+    for (let i = 0; i < (this.storage.length ?? 0); i++) {
+      const key = this.storage.key?.(i);
+      if (key?.startsWith(prefix)) keys.push(key);
+    }
+    let loadError: unknown;
+    const found: { action: PendingAction; order: number }[] = [];
+    for (const key of keys) {
+      const raw = this.storage.getItem(key);
+      if (raw === null) continue;
+      try {
+        const entry = this.parseIndividual(key, raw);
+        // Mã đã mâu thuẫn trong kho cũ cũng không được gửi lại từ bản chuyển dở.
+        if (conflicts.has(entry.action.actionId)) throw new ActionMismatchError(entry.action.actionId);
+        this.nextOrder = Math.max(this.nextOrder, entry.order + 1);
+        found.push(entry);
+      } catch (e) {
+        loadError ??= e;
+        // Kho cách ly nằm ngoài tiền tố quét, không bị đọc lại như một lệnh ở lần mở sau.
+        if (!quarantine(this.storage, this.key, raw, `${key}: ${messageOf(e)}`, this.onPersistError)) throw e;
+        if (this.storage.getItem(key) === raw) this.storage.removeItem(key);
+      }
+    }
+    // Đã ghi dở ở lần trước: giữ bản trùng khớp, dừng nếu cùng mã mà nội dung khác nhau.
+    for (const { action } of found) {
+      const old = this.actions.get(action.actionId);
+      if (old) {
+        this.actions.delete(action.actionId);
+        requireSameAction(old, action);
+      }
+    }
+    if (legacy !== null) {
+      for (const action of this.actions.values()) {
+        if (this.storage.getItem(this.key) !== legacy) break;
+        found.push(this.saveIndividual(action));
+      }
+      if (this.storage.getItem(this.key) === legacy) this.storage.removeItem(this.key);
+    }
+    this.actions.clear();
+    found.sort(
+      (a, b) =>
+        a.action.createdAt - b.action.createdAt ||
+        a.order - b.order ||
+        a.action.actionId.localeCompare(b.action.actionId),
+    );
+    for (const { action } of found) this.actions.set(action.actionId, action);
+    return loadError;
+  }
+
+  private persist(): void {
+    if (this.actions.size === 0) this.storage.removeItem(this.key);
+    else this.storage.setItem(this.key, this.serialize([...this.actions.values()]));
   }
 }
